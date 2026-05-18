@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Investir</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app"></div>
+
+  <script src="db.js"></script>
+  <script src="app.js"></script>
+  <script>
+    (async () => {
+      await DB.init();
+      const user = requireAuth();
+      if(!user) return;
+
+      const myInvests = DB.getInvestments(user.id);
+      // Formato estável YYYY-MM-DD — evita inconsistências entre browsers/locales
+      const todayStr = new Date().toISOString().split('T')[0];
+
+
+      // Calcula dias restantes com base na data de compra
+      function getDaysRemaining(inv) {
+        if (!inv.purchased_at && !inv.createdAt) return inv.days;
+        const purchaseDate = new Date(inv.purchased_at || inv.createdAt);
+        const now = new Date();
+        const diffMs = now - purchaseDate;
+        const daysElapsed = Math.floor(diffMs / (1000 * 60 * 60 * 24));
+        const remaining = inv.days - daysElapsed;
+        return Math.max(0, remaining);
+      }
+
+      window.claimProductProfit = async function(invId, pkgId) {
+        const inv = DB.cache.investments.find(i => i.id == invId);
+        if (!inv) return showToast('Investimento não encontrado', 'error');
+        // Só pode reclamar UMA vez por dia — dias perdidos NÃO acumulam
+        if (inv.last_claim === todayStr) return showToast('Lucro já recebido hoje!', 'info');
+
+        const pkg = CRYPTO_PRODUCTS.find(p => p.id == pkgId);
+        if(!pkg) return;
+
+        // Expiração baseada no CALENDÁRIO real
+        const purchaseDate = new Date(inv.purchased_at || inv.created_at || inv.createdAt || Date.now());
+        const expDate = new Date(purchaseDate);
+        expDate.setDate(expDate.getDate() + (inv.days || pkg.days));
+
+        if (new Date() >= expDate) {
+          await DB.updateInvestment(inv.id, { status: 'completed' });
+          return showToast('O ciclo deste produto expirou!', 'error');
+        }
+
+        const newClaimedDays = (inv.claimed_days || 0) + 1;
+        const newStatus = inv.status;
+
+        await DB.updateInvestment(inv.id, {
+          last_claim: todayStr,
+          claimed_days: newClaimedDays,
+          status: newStatus
+        });
+
+        user.balance += pkg.dailyReturn;
+        user.profit_history = user.profit_history || [];
+        user.profit_history.push({ date: new Date().toISOString(), amount: pkg.dailyReturn });
+        await DB.updateUser(user.id, { balance: user.balance, profit_history: user.profit_history });
+
+        showToast(`Recebeu ${pkg.dailyReturn.toLocaleString()} MZN de lucro!`, 'success');
+        setTimeout(() => location.reload(), 1500);
+      };
+
+      window.buyProduct = async function(id) {
+        const pkg = CRYPTO_PRODUCTS.find(p => p.id === id);
+        if(user.balance < pkg.price) return showToast('Saldo insuficiente', 'error');
+        if(myInvests.find(i => i.packageId === pkg.id)) return showToast('Produto já ativado', 'error');
+
+        if(!confirm(`Ativar ${pkg.name} por ${formatMoney(pkg.price)}?`)) return;
+
+        const hasActiveHigher = myInvests.find(i => i.status !== 'completed' && i.investment >= pkg.price);
+        if (hasActiveHigher) return showToast('Já tem uma máquina activa de igual ou superior valor. Aguarde o ciclo terminar.', 'error');
+
+        const maxCompletedPrice = myInvests.filter(i => i.status === 'completed').reduce((max, i) => Math.max(max, i.investment), 0);
+        if (maxCompletedPrice > 0 && pkg.price <= maxCompletedPrice) {
+            return showToast('Evolução Obrigatória: Compre uma máquina superior ao seu último ciclo.', 'error');
+        }
+
+        user.balance -= pkg.price;
+        await DB.updateUser(user.id, { balance: user.balance });
+        await DB.addInvestment({
+          userId: user.id, packageId: pkg.id, name: pkg.name,
+          investment: pkg.price, returnTotal: pkg.totalReturn, days: pkg.days, claimed_days: 0
+        });
+
+        if (user.referred_by) {
+          const inviter = DB.getUsers().find(u => u.referral_code === user.referred_by);
+          if (inviter) {
+            const bonus = pkg.price * 0.05;
+            const newBalance = (parseFloat(inviter.balance) || 0) + bonus;
+            const newComm = (parseFloat(inviter.commissions) || 0) + bonus;
+            await DB.updateUser(inviter.id, { balance: newBalance, commissions: newComm });
+            inviter.balance = newBalance;
+            inviter.commissions = newComm;
+          }
+        }
+
+        showToast('Ativado com sucesso!', 'success');
+        setTimeout(() => location.reload(), 1500);
+      };
+
+      const html = `
+        ${buildTopbar('Investir', false)}
+
+        <div class="product-list">
+          ${CRYPTO_PRODUCTS.map(p => {
+            const owned = myInvests.find(i => i.packageId === p.id);
+            const maxCompletedPrice = myInvests.filter(i => i.status === 'completed').reduce((max, i) => Math.max(max, i.investment), 0);
+
+            // Expiração baseada no CALENDÁRIO real — independente de logins ou sistema offline
+            let isExpired = false;
+            let daysRemaining = null;
+            if (owned) {
+              const purchaseDate = new Date(owned.purchased_at || owned.created_at || owned.createdAt || Date.now());
+              const expDate = new Date(purchaseDate);
+              expDate.setDate(expDate.getDate() + (owned.days || p.days));
+              const msLeft = expDate - new Date();
+              daysRemaining = Math.max(0, Math.ceil(msLeft / (1000 * 60 * 60 * 24)));
+              isExpired = new Date() >= expDate;
+            }
+
+            const isCompleted = owned && (owned.status === 'completed' || isExpired);
+            // Pode reclamar HOJE apenas uma vez
+            const canClaim = owned && !isCompleted && owned.last_claim !== todayStr;
+
+            // Countdown badge
+            let countdownHtml = '';
+            if (owned && !isCompleted) {
+              const urgencyColor = daysRemaining <= 5 ? '#ef4444' : daysRemaining <= 10 ? '#f59e0b' : '#00C853';
+              countdownHtml = `
+                <div style="background: rgba(0,0,0,0.3); border: 1px solid ${urgencyColor}; border-radius: 8px; padding: 10px 14px; margin-bottom: 14px; display: flex; align-items: center; justify-content: space-between;">
+                  <div style="display:flex; align-items:center; gap:8px;">
+                    <span style="font-size:1.3rem;">⏳</span>
+                    <div>
+                      <div style="font-size:0.72rem; color: var(--text-muted);">Validade do Produto</div>
+                      <div style="font-size:0.95rem; font-weight: bold; color: ${urgencyColor};">
+                        ${daysRemaining === 0 ? 'Expira hoje!' : `Faltam <strong>${daysRemaining}</strong> dia${daysRemaining === 1 ? '' : 's'}`}
+                      </div>
+                    </div>
+                  </div>
+                  <div style="text-align:right;">
+                    <div style="font-size:0.72rem; color: var(--text-muted);">Dias reclamados</div>
+                    <div style="font-size:0.9rem; font-weight:bold;">${owned.claimed_days || 0} / ${p.days}</div>
+                  </div>
+                </div>`;
+            } else if (isCompleted) {
+              countdownHtml = `
+                <div style="background: rgba(239,68,68,0.1); border: 1px solid #ef4444; border-radius: 8px; padding: 10px 14px; margin-bottom: 14px; text-align:center;">
+                  <span style="color:#ef4444; font-weight:bold; font-size:0.9rem;">✅ Ciclo concluído</span>
+                </div>`;
+            }
+
+            let btnHtml = '';
+            if (!owned) {
+              if (maxCompletedPrice > 0 && p.price <= maxCompletedPrice) {
+                btnHtml = `<button class="btn-buy" disabled style="background: var(--border); color: #888;">Upgrade Necessário</button>`;
+              } else {
+                btnHtml = `<button class="btn-buy" onclick="buyProduct(${p.id})">Ativar Agora</button>`;
+              }
+            } else if (isCompleted) {
+              btnHtml = `<button class="btn-buy" disabled style="background: #ef4444; color: #fff;">Ciclo Finalizado</button>`;
+            } else if (canClaim) {
+              btnHtml = `<button class="btn-buy" style="background: #00C853; color: #000;" onclick="claimProductProfit(${owned.id}, ${p.id})">💰 Receber ${p.dailyReturn.toLocaleString()} MT</button>`;
+            } else {
+              btnHtml = `<button class="btn-buy" disabled style="background: var(--border); color: #888;">Lucro Recebido Hoje</button>`;
+            }
+
+            return `
+            <div class="product-card" style="border-top: 3px solid ${p.color};">
+
+              <div class="product-header">
+                <img src="${p.logo}" class="product-img" style="border: 2px solid ${p.color};">
+                <div>
+                  <div class="product-name" style="color: ${p.color};">${p.fullName}</div>
+                  <div class="product-desc">VIP ${p.vipLevel} • ${p.days} Dias de Ciclo</div>
+                </div>
+              </div>
+
+              ${countdownHtml}
+
+              <div class="product-details">
+                <div class="p-detail">
+                  <div class="p-lbl">Preço (MT)</div>
+                  <div class="p-val">${p.price.toLocaleString()}</div>
+                </div>
+                <div class="p-detail">
+                  <div class="p-lbl">Renda Diária</div>
+                  <div class="p-val" style="color: var(--primary);">${p.dailyReturn.toLocaleString()}</div>
+                </div>
+                <div class="p-detail">
+                  <div class="p-lbl">Retorno Total</div>
+                  <div class="p-val">${p.totalReturn.toLocaleString()}</div>
+                </div>
+              </div>
+
+              ${btnHtml}
+            </div>
+            `;
+          }).join('')}
+        </div>
+
+        ${buildBottomNav('invest')}
+      `;
+
+      document.getElementById('app').innerHTML = html;
+    })();
+  </script>
+</body>
+</html>
+
